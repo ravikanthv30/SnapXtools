@@ -1,0 +1,29 @@
+# Generated scan/album outputs (may contain personal thumbnails, GPS & file paths)
+output*/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+manifest.json
+albums_manifest.json
+ui_history.json
+plan.json
+albums_plan.json
+report.html
+
+# Downloaded ONNX models (fetch via setup_models.py)
+models/*.onnx
+models/*.json
+models/*.part
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/

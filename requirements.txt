@@ -1,0 +1,14 @@
+# Core (required)
+numpy>=1.26
+Pillow>=10.0
+onnxruntime>=1.18
+Send2Trash>=1.8
+
+# Needed for offline CLIP zero-shot album label embeddings
+tokenizers>=0.19
+
+# Optional: HEIC/HEIF support (iPhone/Android photos)
+# pillow-heif>=0.16
+
+# Optional: 100% offline city/place lookup for Album Sorting
+# reverse_geocoder>=1.5.1
