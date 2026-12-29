@@ -87,6 +87,14 @@ class PhotoGroup:
     max_face_sim: float | None = None
 
 
+def count_prominent_faces(photo: PhotoRecord, area_ratio: float = 0.25, min_score: float = 0.55) -> int:
+    valid = [f for f in photo.faces if f.det_score >= min_score and f.area > 0.0]
+    if not valid:
+        return 0
+    max_area = max(f.area for f in valid)
+    return sum(1 for f in valid if f.area >= area_ratio * max_area)
+
+
 def evaluate_pair(
     a: PhotoRecord,
     b: PhotoRecord,
@@ -117,8 +125,33 @@ def evaluate_pair(
         if orient_a != orient_b:
             return None
 
-    # Keep at least one photo per person even within the same timestamp/location
+    # Keep different people-count photos in separate groups (e.g. 1 kid vs 2 kids vs 3 people),
+    # while skipping fragile exact-count checks for big crowd shots (>= 5 valid faces each)
+    # and allowing ±1 jitter on tight near-identical bursts with the same total face count.
     both_have_faces = bool(a.faces) and bool(b.faces)
+    if cfg.require_same_face_count and both_have_faces:
+        valid_a = sum(1 for f in a.faces if f.det_score >= cfg.prominent_face_min_score)
+        valid_b = sum(1 for f in b.faces if f.det_score >= cfg.prominent_face_min_score)
+        is_crowd_pair = valid_a >= 5 and valid_b >= 5
+        if not is_crowd_pair:
+            cnt_a = count_prominent_faces(a, cfg.prominent_face_area_ratio, cfg.prominent_face_min_score)
+            cnt_b = count_prominent_faces(b, cfg.prominent_face_area_ratio, cfg.prominent_face_min_score)
+            if cnt_a != cnt_b:
+                is_near_identical_burst = (
+                    a.capture_ts is not None
+                    and b.capture_ts is not None
+                    and abs(a.capture_ts - b.capture_ts) <= cfg.burst_tight_window_seconds
+                    and scene_sim >= 0.93
+                    and face_sim is not None
+                    and face_sim >= 0.75
+                    and abs(cnt_a - cnt_b) <= 1
+                    and len(a.faces) == len(b.faces)
+                    and len(a.faces) >= 3
+                )
+                if not is_near_identical_burst:
+                    return None
+
+    # Keep at least one photo per person even within the same timestamp/location
     if (
         cfg.require_face_match_when_both_have_faces
         and both_have_faces
@@ -154,8 +187,12 @@ def evaluate_pair(
             face_floor = cfg.face_scene_floor_tier1 if is_tight_burst else cfg.face_scene_floor_tier1_non_burst
         if scene_sim >= thr:
             return MatchEdge(0, 0, "tier1", scene_sim, face_sim, td, gd, "time+gps+scene")
-        if both_have_faces and face_sim is not None and face_sim >= cfg.face_threshold and scene_sim >= face_floor:
-            return MatchEdge(0, 0, "tier1", scene_sim, face_sim, td, gd, "time+gps+face")
+        if both_have_faces and face_sim is not None and face_sim >= cfg.face_threshold:
+            valid_a = sum(1 for f in a.faces if f.det_score >= cfg.prominent_face_min_score)
+            valid_b = sum(1 for f in b.faces if f.det_score >= cfg.prominent_face_min_score)
+            eff_floor = 0.85 if (valid_a >= 5 and valid_b >= 5 and td <= 60.0) else face_floor
+            if scene_sim >= eff_floor:
+                return MatchEdge(0, 0, "tier1", scene_sim, face_sim, td, gd, "time+gps+face")
         return None
 
     # Tier 2: both have timestamp, GPS missing on either
@@ -170,8 +207,13 @@ def evaluate_pair(
             thr = cfg.scene_threshold_tier2 if is_tight_burst else cfg.scene_threshold_tier2_non_burst
         if scene_sim >= thr:
             return MatchEdge(0, 0, "tier2", scene_sim, face_sim, td, None, "time+scene")
-        if both_have_faces and face_sim is not None and face_sim >= cfg.face_threshold and scene_sim >= cfg.face_scene_floor_tier2:
-            return MatchEdge(0, 0, "tier2", scene_sim, face_sim, td, None, "time+face")
+        # In big crowd shots (>= 5 valid faces each) taken within a minute, allow slightly looser scene floor
+        if both_have_faces and face_sim is not None and face_sim >= cfg.face_threshold:
+            valid_a = sum(1 for f in a.faces if f.det_score >= cfg.prominent_face_min_score)
+            valid_b = sum(1 for f in b.faces if f.det_score >= cfg.prominent_face_min_score)
+            crowd_floor = 0.85 if (valid_a >= 5 and valid_b >= 5 and td <= 60.0) else cfg.face_scene_floor_tier2
+            if scene_sim >= crowd_floor:
+                return MatchEdge(0, 0, "tier2", scene_sim, face_sim, td, None, "time+face")
         return None
 
     # Tier 3: missing timestamp on either photo (stricter visual-only fallback)
@@ -198,8 +240,13 @@ def cluster_photos(
     uf = UnionFind(n)
     edges: list[MatchEdge] = []
 
-    # Track face-bearing members per component root (O(|comp|) instead of O(n))
+    # Track face-bearing members & timestamp span per component root
     face_members: dict[int, list[int]] = {i: ([i] if photos[i].faces else []) for i in range(n)}
+    comp_ts_span: dict[int, tuple[float, float]] = {
+        i: (photos[i].capture_ts, photos[i].capture_ts)  # type: ignore[misc]
+        for i in range(n)
+        if photos[i].capture_ts is not None
+    }
 
     def _merge_components(ri: int, rj: int) -> None:
         if ri == rj:
@@ -211,11 +258,25 @@ def cluster_photos(
             face_members.setdefault(new_root, []).extend(face_members.pop(old_root))
         else:
             face_members.pop(old_root, None)
+        s_old = comp_ts_span.pop(old_root, None)
+        s_new = comp_ts_span.get(new_root)
+        if s_old is not None and s_new is not None:
+            comp_ts_span[new_root] = (min(s_old[0], s_new[0]), max(s_old[1], s_new[1]))
+        elif s_old is not None:
+            comp_ts_span[new_root] = s_old
 
     def _can_merge(i: int, j: int) -> bool:
         ri, rj = uf.find(i), uf.find(j)
         if ri == rj:
             return False
+        # Prevent transitive time drift across minutes (e.g. A~B~C~D over 5 min)
+        if cfg.max_group_span_seconds > 0:
+            si = comp_ts_span.get(ri)
+            sj = comp_ts_span.get(rj)
+            if si is not None and sj is not None:
+                merged_span = max(si[1], sj[1]) - min(si[0], sj[0])
+                if merged_span > cfg.max_group_span_seconds:
+                    return False
         if not cfg.require_face_match_when_both_have_faces:
             return True
         # Prevent transitive chaining through a faceless photo (e.g. personA -- no_face -- personB)

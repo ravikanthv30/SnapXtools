@@ -69,6 +69,9 @@ class PhotoRecord:
     sharpness: float
     scene_model: str | None = None
     scene_emb: list[float] | None = None
+    f_number: float | None = None
+    focal_length: float | None = None
+    bg_sharpness: float | None = None
     faces: list[FaceRecord] = field(default_factory=list)
 
 
@@ -87,6 +90,9 @@ CREATE TABLE IF NOT EXISTS photos (
     gps_lat         REAL,
     gps_lon         REAL,
     sharpness       REAL NOT NULL,
+    f_number        REAL,
+    focal_length    REAL,
+    bg_sharpness    REAL,
     scene_model     TEXT,
     scene_dim       INTEGER,
     scene_emb       BLOB,
@@ -133,6 +139,11 @@ class PhotoCache:
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA_SQL)
+        # Safe additive migration for existing cache DBs
+        existing_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(photos)").fetchall()}
+        for col, col_type in (("f_number", "REAL"), ("focal_length", "REAL"), ("bg_sharpness", "REAL")):
+            if col not in existing_cols:
+                self.conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {col_type}")
         self.conn.commit()
 
     def close(self) -> None:
@@ -188,6 +199,7 @@ class PhotoCache:
                 )
             )
 
+        row_keys = set(row.keys())
         return PhotoRecord(
             path=row["path"],
             size=row["size"],
@@ -200,6 +212,9 @@ class PhotoCache:
             gps_lat=row["gps_lat"],
             gps_lon=row["gps_lon"],
             sharpness=row["sharpness"],
+            f_number=row["f_number"] if "f_number" in row_keys else None,
+            focal_length=row["focal_length"] if "focal_length" in row_keys else None,
+            bg_sharpness=row["bg_sharpness"] if "bg_sharpness" in row_keys else None,
             scene_model=row["scene_model"],
             scene_emb=unpack_f32(row["scene_emb"], row["scene_dim"]),
             faces=faces,
@@ -213,8 +228,9 @@ class PhotoCache:
             INSERT INTO photos (
                 path, size, mtime, sha256, width, height,
                 capture_ts, ts_source, gps_lat, gps_lon,
-                sharpness, scene_model, scene_dim, scene_emb, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                sharpness, f_number, focal_length, bg_sharpness,
+                scene_model, scene_dim, scene_emb, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 size = excluded.size,
                 mtime = excluded.mtime,
@@ -226,6 +242,9 @@ class PhotoCache:
                 gps_lat = excluded.gps_lat,
                 gps_lon = excluded.gps_lon,
                 sharpness = excluded.sharpness,
+                f_number = excluded.f_number,
+                focal_length = excluded.focal_length,
+                bg_sharpness = excluded.bg_sharpness,
                 scene_model = excluded.scene_model,
                 scene_dim = excluded.scene_dim,
                 scene_emb = excluded.scene_emb,
@@ -243,6 +262,9 @@ class PhotoCache:
                 rec.gps_lat,
                 rec.gps_lon,
                 rec.sharpness,
+                rec.f_number,
+                rec.focal_length,
+                rec.bg_sharpness,
                 rec.scene_model,
                 scene_dim,
                 scene_blob,

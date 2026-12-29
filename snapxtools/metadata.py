@@ -27,6 +27,8 @@ _TAG_DATETIME_ORIGINAL = 0x9003
 _TAG_DATETIME_DIGITIZED = 0x9004
 _TAG_SUBSEC_ORIGINAL = 0x9291
 _TAG_SUBSEC_DIGITIZED = 0x9292
+_TAG_FNUMBER = 0x829D
+_TAG_FOCAL_LENGTH = 0x920A
 
 
 @dataclass
@@ -35,6 +37,8 @@ class PhotoMetadata:
     ts_source: str  # 'exif' | 'filename' | 'none'
     gps_lat: float | None
     gps_lon: float | None
+    f_number: float | None = None
+    focal_length: float | None = None
 
 
 def parse_exif_datetime(raw: str | None, subsec: str | None = None) -> float | None:
@@ -112,6 +116,8 @@ def extract_metadata_from_exif(exif_obj: Any, path: Path | str) -> PhotoMetadata
     ts_source = "none"
     gps_lat: float | None = None
     gps_lon: float | None = None
+    f_number: float | None = None
+    focal_length: float | None = None
 
     if exif_obj:
         exif_ifd: dict[int, Any] = {}
@@ -119,6 +125,23 @@ def extract_metadata_from_exif(exif_obj: Any, path: Path | str) -> PhotoMetadata
             exif_ifd = exif_obj.get_ifd(_TAG_EXIF_IFD) or {}
         except Exception:
             exif_ifd = {}
+
+        raw_fn = exif_ifd.get(_TAG_FNUMBER) or exif_obj.get(_TAG_FNUMBER)
+        if raw_fn is not None:
+            try:
+                val = _rational_to_float(raw_fn)
+                if math.isfinite(val) and 0.5 <= val <= 64.0:
+                    f_number = val
+            except Exception:
+                pass
+        raw_fl = exif_ifd.get(_TAG_FOCAL_LENGTH) or exif_obj.get(_TAG_FOCAL_LENGTH)
+        if raw_fl is not None:
+            try:
+                val = _rational_to_float(raw_fl)
+                if math.isfinite(val) and 1.0 <= val <= 2000.0:
+                    focal_length = val
+            except Exception:
+                pass
 
         for dt_tag, sub_tag in (
             (_TAG_DATETIME_ORIGINAL, _TAG_SUBSEC_ORIGINAL),
@@ -165,6 +188,8 @@ def extract_metadata_from_exif(exif_obj: Any, path: Path | str) -> PhotoMetadata
         ts_source=ts_source,
         gps_lat=gps_lat,
         gps_lon=gps_lon,
+        f_number=f_number,
+        focal_length=focal_length,
     )
 
 

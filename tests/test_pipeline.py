@@ -150,6 +150,49 @@ class TestSmartPhotoGrouper(unittest.TestCase):
         badges = flag_solo_photo(edge_crop, self.cfg.ranking)
         self.assertIn("Edge-Cropped", badges)
 
+    def test_phase1_face_count_head_pose_and_multi_keeper(self) -> None:
+        # 1) Different face counts stay in the SAME group for side-by-side review,
+        #    with 1 KEEPER protected per distinct people count + count badges!
+        one_kid = PhotoRecord(
+            "one.jpg", 100, 1, "k1", 6720, 4480, 1000.0, "exif", None, None, 200.0,
+            scene_emb=[1.0, 0.0],
+            faces=[FaceRecord(0, 0.92, 0.3, 0.2, 0.5, 0.6, None, 80.0, 0.9, "heuristic", "s", [1.0, 0.0])],
+        )
+        two_kids = PhotoRecord(
+            "two.jpg", 100, 1, "k2", 6720, 4480, 1002.0, "exif", None, None, 200.0,
+            scene_emb=[1.0, 0.0],
+            faces=[
+                FaceRecord(0, 0.92, 0.2, 0.2, 0.4, 0.6, None, 80.0, 0.9, "heuristic", "s", [1.0, 0.0]),
+                FaceRecord(1, 0.90, 0.55, 0.2, 0.75, 0.6, None, 80.0, 0.9, "heuristic", "s", [0.0, 1.0]),
+            ],
+        )
+        grps = cluster_photos([one_kid, two_kids], self.cfg.clustering)
+        self.assertEqual(len(grps), 1)
+        fc_ranked = rank_group(grps[0].photos, self.cfg.ranking)
+        self.assertTrue(all(r.is_keeper for r in fc_ranked))
+        fc_badges = {r.photo.path: r.badges for r in fc_ranked}
+        self.assertIn("1 Person", fc_badges["one.jpg"])
+        self.assertIn("2 People", fc_badges["two.jpg"])
+
+        # 2) Straight-on face beats head-down face; portrait bokeh (f/1.8) not flagged Blurry; multi-keeper keeps 2
+        straight_lm = [[0.4, 0.4], [0.6, 0.4], [0.5, 0.52], [0.42, 0.62], [0.58, 0.62]]
+        down_lm = [[0.4, 0.4], [0.6, 0.4], [0.5, 0.58], [0.42, 0.62], [0.58, 0.62]]  # pitch_ratio ~ 0.82
+        p_a = PhotoRecord("a.jpg", 1, 1, "a", 6720, 4480, 1000.0, "exif", None, None, 120.0, f_number=1.8,
+                          faces=[FaceRecord(0, 0.95, 0.35, 0.25, 0.65, 0.75, straight_lm, 60.0, 0.9, "heuristic")])
+        p_b = PhotoRecord("b.jpg", 1, 1, "b", 6720, 4480, 1001.0, "exif", None, None, 125.0, f_number=1.8,
+                          faces=[FaceRecord(0, 0.95, 0.35, 0.25, 0.65, 0.75, straight_lm, 62.0, 0.88, "heuristic")])
+        p_c = PhotoRecord("c.jpg", 1, 1, "c", 6720, 4480, 1002.0, "exif", None, None, 120.0, f_number=1.8,
+                          faces=[FaceRecord(0, 0.95, 0.35, 0.25, 0.65, 0.75, down_lm, 60.0, 0.85, "heuristic")])
+        p_d = PhotoRecord("d.jpg", 1, 1, "d", 6720, 4480, 1003.0, "exif", None, None, 300.0, f_number=1.8,
+                          faces=[FaceRecord(0, 0.95, 0.35, 0.25, 0.65, 0.75, straight_lm, 45.0, 0.80, "heuristic")])
+        ranked = rank_group([p_a, p_b, p_c, p_d], self.cfg.ranking)
+        by_n = {r.photo.path: r for r in ranked}
+        self.assertIn("Head Down", by_n["c.jpg"].badges)
+        self.assertNotIn("Blurry", by_n["a.jpg"].badges)
+        keepers = [r.photo.path for r in ranked if r.is_keeper]
+        self.assertEqual(len(keepers), 2)
+        self.assertNotIn("c.jpg", keepers)
+
     def test_ranking_penalties_eyes_closed_and_edge_crop(self) -> None:
         good = PhotoRecord(
             "good.jpg", 100, 1, "h1", 4000, 3000, 1000.0, "exif", None, None, 120.0,
@@ -216,6 +259,7 @@ class TestSmartPhotoGrouper(unittest.TestCase):
     def test_album_ui_server_copy_and_undo(self) -> None:
         import threading
         import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -248,7 +292,7 @@ class TestSmartPhotoGrouper(unittest.TestCase):
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
             try:
-                html_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
+                html_body = opener.open(f"http://127.0.0.1:{port}/").read().decode("utf-8")
                 self.assertIn("SnapSort", html_body)
 
                 edited = [
@@ -266,14 +310,14 @@ class TestSmartPhotoGrouper(unittest.TestCase):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                res = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                res = json.loads(opener.open(req).read().decode("utf-8"))
                 self.assertEqual(res["applied"], 1)
                 copied = photos_dir / "Albums" / "NYC_Renamed" / "p1.jpg"
                 self.assertTrue(copied.exists())
                 self.assertTrue(p1.exists())
 
                 undo_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/undo", data=b"{}", method="POST")
-                undo_res = json.loads(urllib.request.urlopen(undo_req).read().decode("utf-8"))
+                undo_res = json.loads(opener.open(undo_req).read().decode("utf-8"))
                 self.assertEqual(undo_res["restored"], 1)
                 self.assertFalse(copied.exists())
             finally:
@@ -346,6 +390,7 @@ class TestSmartPhotoGrouper(unittest.TestCase):
     def test_apply_selected_paths_and_ui_server_endpoints(self) -> None:
         import threading
         import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -392,11 +437,14 @@ class TestSmartPhotoGrouper(unittest.TestCase):
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
             try:
-                html_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode("utf-8")
+                html_body = opener.open(f"http://127.0.0.1:{port}/").read().decode("utf-8")
                 self.assertIn("SnapSweep", html_body)
 
-                state = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
+                state = json.loads(opener.open(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
                 self.assertTrue(state["exists"][str(p2)])
+
+                prog = json.loads(opener.open(f"http://127.0.0.1:{port}/api/progress").read().decode("utf-8"))
+                self.assertEqual(prog["state"], "idle")
 
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/apply",
@@ -404,11 +452,11 @@ class TestSmartPhotoGrouper(unittest.TestCase):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                res = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                res = json.loads(opener.open(req).read().decode("utf-8"))
                 self.assertEqual(res["applied"], 1)
                 self.assertFalse(p2.exists())
 
-                state_after1 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
+                state_after1 = json.loads(opener.open(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
                 self.assertEqual(state_after1["saved_bytes"], 3)
                 self.assertEqual(state_after1["removed_count"], 1)
                 self.assertEqual(state_after1["moved_review_count"], 1)
@@ -420,20 +468,20 @@ class TestSmartPhotoGrouper(unittest.TestCase):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                res2 = json.loads(urllib.request.urlopen(req2).read().decode("utf-8"))
+                res2 = json.loads(opener.open(req2).read().decode("utf-8"))
                 self.assertEqual(res2["applied"], 1)
 
-                state_after2 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
+                state_after2 = json.loads(opener.open(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
                 self.assertEqual(state_after2["saved_bytes"], 6)
                 self.assertEqual(state_after2["removed_count"], 2)
                 self.assertEqual(state_after2["moved_review_count"], 2)
 
                 # Undo restores last batch (p1), leaving p2 counted as saved
                 undo_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/undo", data=b"{}", method="POST")
-                undo_res = json.loads(urllib.request.urlopen(undo_req).read().decode("utf-8"))
+                undo_res = json.loads(opener.open(undo_req).read().decode("utf-8"))
                 self.assertEqual(undo_res["restored"], 1)
                 self.assertTrue(p1.exists())
-                state_after_undo = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
+                state_after_undo = json.loads(opener.open(f"http://127.0.0.1:{port}/api/state").read().decode("utf-8"))
                 self.assertEqual(state_after_undo["saved_bytes"], 3)
                 self.assertEqual(state_after_undo["removed_count"], 1)
             finally:

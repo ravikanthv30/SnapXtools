@@ -7,7 +7,7 @@ from typing import Any
 
 from .cache import FaceRecord
 from .config import AppConfig
-from .image_ops import align_face_5pt, crop_normalized_box, laplacian_variance
+from .image_ops import align_face_5pt, crop_normalized_box, tenengrad_sharpness
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +27,11 @@ def _create_session(model_path: Path, providers: list[str]) -> Any:
 
     sess_opts = ort.SessionOptions()
     sess_opts.log_severity_level = 3  # ERROR only (suppresses harmless initializer warnings from SFace)
+    sess_opts.inter_op_num_threads = 1
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    # Prevent CPU busy-wait spinlocks between small-batch ONNX layers on Windows/hybrid CPUs
+    sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    sess_opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
     available = ort.get_available_providers()
     chosen = [p for p in providers if p in available] or ["CPUExecutionProvider"]
     return ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=chosen)
@@ -307,16 +312,9 @@ class ModelBundle:
             vec = outputs[0][0]
         return _l2_normalize(vec)
 
-    def detect_and_embed_faces(self, rgb_image: Any) -> list[FaceRecord]:
-        if self._face_det_sess is None or self._face_emb_sess is None:
-            return []
+    def _run_yunet_on_image(self, rgb_image: Any, input_size: int, score_thr: float) -> tuple[Any, Any, Any]:
         import numpy as np
         from PIL import Image
-
-        fd_cfg = self.cfg.models.get("face_detector", {})
-        input_size = int(fd_cfg.get("input_size", 640))
-        score_thr = float(fd_cfg.get("score_threshold", 0.65))
-        nms_thr = float(fd_cfg.get("nms_threshold", 0.35))
 
         orig_w, orig_h = rgb_image.size
         scale = min(input_size / max(1, orig_w), input_size / max(1, orig_h))
@@ -389,11 +387,68 @@ class ModelBundle:
             kps_list.append(decoded_kps)
 
         if not boxes_list:
+            return None, None, None
+        return (
+            np.concatenate(boxes_list, axis=0),
+            np.concatenate(scores_list, axis=0),
+            np.concatenate(kps_list, axis=0),
+        )
+
+    def detect_and_embed_faces(self, rgb_image: Any) -> list[FaceRecord]:
+        if self._face_det_sess is None or self._face_emb_sess is None:
+            return []
+        import numpy as np
+
+        fd_cfg = self.cfg.models.get("face_detector", {})
+        input_size = int(fd_cfg.get("input_size", 640))
+        score_thr = float(fd_cfg.get("score_threshold", 0.48))
+        nms_thr = float(fd_cfg.get("nms_threshold", 0.35))
+        tile_high_res = bool(fd_cfg.get("tile_high_res", True))
+        tile_min_side = int(fd_cfg.get("tile_min_side_px", 2400))
+
+        orig_w, orig_h = rgb_image.size
+        boxes_acc = []
+        scores_acc = []
+        kps_acc = []
+
+        b0, s0, k0 = self._run_yunet_on_image(rgb_image, input_size, score_thr)
+        max_area_ratio = 0.0
+        if b0 is not None:
+            boxes_acc.append(b0)
+            scores_acc.append(s0)
+            kps_acc.append(k0)
+            areas = np.maximum(0.0, b0[:, 2] - b0[:, 0]) * np.maximum(0.0, b0[:, 3] - b0[:, 1])
+            max_area_ratio = float(areas.max()) / max(1.0, float(orig_w * orig_h))
+
+        # High-res DSLR rescue pass: 2x2 overlapping tiles (~1.7x more detail for small/wide faces)
+        if tile_high_res and max(orig_w, orig_h) >= tile_min_side and (b0 is None or max_area_ratio < 0.025):
+            tw = int(round(orig_w * 0.60))
+            th = int(round(orig_h * 0.60))
+            xs = [0, max(0, orig_w - tw)]
+            ys = [0, max(0, orig_h - th)]
+            for ox in xs:
+                for oy in ys:
+                    tile = rgb_image.crop((ox, oy, ox + tw, oy + th))
+                    bt, st, kt = self._run_yunet_on_image(tile, input_size, score_thr)
+                    if bt is None:
+                        continue
+                    bt = bt.copy()
+                    kt = kt.copy()
+                    bt[:, [0, 2]] += ox
+                    bt[:, [1, 3]] += oy
+                    for k in range(5):
+                        kt[:, 2 * k] += ox
+                        kt[:, 2 * k + 1] += oy
+                    boxes_acc.append(bt)
+                    scores_acc.append(st)
+                    kps_acc.append(kt)
+
+        if not boxes_acc:
             return []
 
-        all_boxes = np.concatenate(boxes_list, axis=0)
-        all_scores = np.concatenate(scores_list, axis=0)
-        all_kps = np.concatenate(kps_list, axis=0)
+        all_boxes = np.concatenate(boxes_acc, axis=0)
+        all_scores = np.concatenate(scores_acc, axis=0)
+        all_kps = np.concatenate(kps_acc, axis=0)
 
         keep_idxs = _nms_xyxy(all_boxes, all_scores, nms_thr)
         records: list[FaceRecord] = []
@@ -403,17 +458,19 @@ class ModelBundle:
             by1 = float(max(0.0, min(orig_h, all_boxes[i, 1])))
             bx2 = float(max(0.0, min(orig_w, all_boxes[i, 2])))
             by2 = float(max(0.0, min(orig_h, all_boxes[i, 3])))
-            if bx2 - bx1 < 12.0 or by2 - by1 < 12.0:
+            if bx2 - bx1 < 18.0 or by2 - by1 < 18.0:
                 continue
 
             nx1, ny1, nx2, ny2 = bx1 / orig_w, by1 / orig_h, bx2 / orig_w, by2 / orig_h
             lm_px = [[float(all_kps[i, 2 * k]), float(all_kps[i, 2 * k + 1])] for k in range(5)]
             lm_norm = [[p[0] / orig_w, p[1] / orig_h] for p in lm_px]
 
-            face_crop = crop_normalized_box(rgb_image, nx1, ny1, nx2, ny2)
-            sharp = laplacian_variance(face_crop, max_side=256)
+            # Align once and compute BOTH embedding + robust eye-band Tenengrad sharpness
+            aligned = align_face_5pt(rgb_image, lm_px, output_size=112)
+            eye_band = aligned.crop((18, 32, 94, 70))
+            sharp = tenengrad_sharpness(eye_band)
 
-            emb = self._embed_aligned_face(rgb_image, lm_px)
+            emb = self._embed_from_aligned(aligned)
             eyes_score, eye_source = self._score_eyes(rgb_image, lm_px, bx2 - bx1)
 
             records.append(
@@ -439,15 +496,16 @@ class ModelBundle:
             rec.face_index = idx
         return records
 
-    def _embed_aligned_face(self, rgb_image: Any, landmarks_px: list[list[float]]) -> list[float]:
+    def _embed_from_aligned(self, aligned: Any) -> list[float]:
         import numpy as np
+        from PIL import Image
 
         fe_cfg = self.cfg.models.get("face_embedder", {})
         out_size = int(fe_cfg.get("input_size", 112))
         norm_mode = str(fe_cfg.get("norm_mode", "bgr_255"))
 
-        aligned = align_face_5pt(rgb_image, landmarks_px, output_size=out_size)
-        arr = np.asarray(aligned, dtype=np.float32)
+        img = aligned if aligned.size == (out_size, out_size) else aligned.resize((out_size, out_size), Image.Resampling.BILINEAR)
+        arr = np.asarray(img, dtype=np.float32)
 
         if norm_mode == "bgr_255":
             arr = arr[:, :, ::-1]
@@ -460,6 +518,11 @@ class ModelBundle:
         inp_name = self._face_emb_sess.get_inputs()[0].name
         out = self._face_emb_sess.run(None, {inp_name: tensor})[0][0]
         return _l2_normalize(out)
+
+    def _embed_aligned_face(self, rgb_image: Any, landmarks_px: list[list[float]]) -> list[float]:
+        fe_cfg = self.cfg.models.get("face_embedder", {})
+        out_size = int(fe_cfg.get("input_size", 112))
+        return self._embed_from_aligned(align_face_5pt(rgb_image, landmarks_px, output_size=out_size))
 
     def _score_eyes(
         self, rgb_image: Any, landmarks_px: list[list[float]], face_w: float

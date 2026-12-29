@@ -188,6 +188,16 @@ let NEXT_NEW_ID = 1;
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function fmtDuration(sec) {
+  if (sec == null || isNaN(sec)) return '';
+  const s = Number(sec);
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const r = Math.round(s - m * 60);
+  if (m < 60) return `${m}m ${r}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m ${r}s`;
+}
 function fmtBytes(n) {
   let v = Number(n || 0);
   for (const u of ['B','KB','MB','GB']) {
@@ -369,7 +379,7 @@ function render() {
         <div class="stat-box">
           <div class="stat-label">Processed</div>
           <div class="stat-value">${totalProcessed}</div>
-          <div class="stat-sub">photo(s) scanned</div>
+          <div class="stat-sub">photo(s) scanned${plan.summary?.elapsed_sec != null ? ' · took ' + fmtDuration(plan.summary.elapsed_sec) : ''}</div>
         </div>
       </div>
       <div class="stats-row-label">Album Suggestions</div>

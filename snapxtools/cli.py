@@ -11,7 +11,7 @@ from .albums import build_smart_album_plan
 from .cache import PhotoCache, PhotoRecord
 from .clustering import cluster_photos
 from .config import AppConfig, load_config
-from .image_ops import compute_sha256, laplacian_variance, load_image_and_metadata
+from .image_ops import background_sharpness, compute_sha256, laplacian_variance, load_image_and_metadata
 from .models import ModelBundle
 from .ranking import flag_solo_photo, rank_group
 from .report import generate_html_report
@@ -67,7 +67,34 @@ def _ensure_album_text_embeddings(
     return ev, neu
 
 
-def _cmd_scan(args: argparse.Namespace) -> int:
+def _cmd_scan(args: argparse.Namespace, progress_cb: Any | None = None) -> int:
+    import time as _time
+
+    t_start = _time.monotonic()
+
+    def _emit(
+        stage: str,
+        current: int = 0,
+        total: int = 0,
+        current_file: str = "",
+        cache_hits_n: int = 0,
+        errors_n: int = 0,
+        message: str = "",
+    ) -> None:
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "stage": stage,
+                    "current": current,
+                    "total": total,
+                    "current_file": current_file,
+                    "cache_hits": cache_hits_n,
+                    "errors": errors_n,
+                    "elapsed_sec": round(_time.monotonic() - t_start, 1),
+                    "message": message,
+                }
+            )
+
     cfg = load_config(args.config)
     if args.time_window is not None:
         cfg.clustering.time_window_minutes = args.time_window
@@ -87,14 +114,18 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_path = Path(args.cache).resolve() if args.cache else out_dir / "cache.sqlite"
 
+    _emit("loading_models", message="Loading local ONNX models...")
     bundle = ModelBundle(cfg, allow_fallback=args.allow_fallback)
+    _emit("discovering", message="Discovering images...")
     files = _discover_images(input_dir, cfg.supported_extensions)
-    print(f"Found {len(files)} images in {input_dir}")
+    total_files = len(files)
+    print(f"Found {total_files} images in {input_dir}")
     print(
         f"Models — scene: {bundle.status.scene_mode} ({bundle.status.scene_model_name}), "
         f"face: {bundle.status.face_mode}, eye: {bundle.status.eye_mode}, "
         f"album tags: {bundle.status.text_mode}"
     )
+    _emit("analyzing", 0, total_files, message=f"Found {total_files} image(s). Starting analysis...")
 
     records: list[PhotoRecord] = []
     cache_hits = 0
@@ -117,14 +148,18 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if cached is not None:
                 records.append(cached)
                 cache_hits += 1
+                if idx == 1 or idx % 10 == 0 or idx == total_files:
+                    _emit("analyzing", idx, total_files, path.name, cache_hits, errors, f"Cached: {path.name}")
                 continue
 
             try:
+                _emit("analyzing", idx - 1, total_files, path.name, cache_hits, errors, f"Analyzing {path.name}...")
                 rgb, meta = load_image_and_metadata(path)
                 sha256 = compute_sha256(path)
                 sharp = laplacian_variance(rgb)
                 scene_emb = bundle.encode_scene(rgb)
                 faces = bundle.detect_and_embed_faces(rgb)
+                bg_sharp = background_sharpness(rgb, faces) if faces else None
 
                 rec = PhotoRecord(
                     path=path_str,
@@ -138,6 +173,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     gps_lat=meta.gps_lat,
                     gps_lon=meta.gps_lon,
                     sharpness=sharp,
+                    f_number=meta.f_number,
+                    focal_length=meta.focal_length,
+                    bg_sharpness=bg_sharp,
                     scene_model=bundle.status.scene_model_name,
                     scene_emb=scene_emb,
                     faces=faces,
@@ -146,14 +184,17 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 if idx % 20 == 0:
                     cache.conn.commit()
                 records.append(rec)
-                print(f"[{idx}/{len(files)}] Analyzed {path.name} ({len(faces)} face(s), ts={meta.ts_source})")
+                print(f"[{idx}/{total_files}] Analyzed {path.name} ({len(faces)} face(s), ts={meta.ts_source})")
+                _emit("analyzing", idx, total_files, path.name, cache_hits, errors, f"Analyzed {path.name} ({len(faces)} face(s))")
             except Exception as exc:
                 errors += 1
                 log.warning("Skipping %s: %s", path, exc)
+                _emit("analyzing", idx, total_files, path.name, cache_hits, errors, f"Skipped {path.name}")
 
         cache.conn.commit()
 
     print(f"Processed {len(records)} images ({cache_hits} from cache, {errors} skipped).")
+    _emit("clustering", total_files, total_files, "", cache_hits, errors, "Grouping similar photos and ranking keepers...")
 
     groups = cluster_photos(
         records,
@@ -235,6 +276,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     )
     excluded_count = len(records) - len(grouped_paths)
 
+    elapsed_sec = round(_time.monotonic() - t_start, 1)
+
     plan = {
         "version": 1,
         "input_dir": str(input_dir),
@@ -258,6 +301,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             "total_bytes": total_bytes,
             "grouped_bytes": grouped_bytes,
             "potential_savings_bytes": potential_savings_bytes,
+            "elapsed_sec": elapsed_sec,
         },
         "groups": plan_groups,
         "flagged_unique": flagged_unique,
@@ -269,7 +313,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     report_path = out_dir / "report.html"
     generate_html_report(plan, report_path, embed_thumbnails=not args.no_thumbnails)
 
-    print(f"Found {len(plan_groups)} similar group(s) ({review_candidates} photo(s) flagged as Duplicate).")
+    print(f"Found {len(plan_groups)} similar group(s) ({review_candidates} photo(s) flagged as Duplicate) in {elapsed_sec:.1f}s.")
     print(f"Dry-run plan:  {plan_path}")
     print(f"HTML report:   {report_path}")
     return 0
@@ -310,6 +354,9 @@ def _cmd_ui(args: argparse.Namespace) -> int:
 
 
 def _cmd_albums(args: argparse.Namespace) -> int:
+    import time as _time
+
+    t_start = _time.monotonic()
     cfg = load_config(args.config)
     if args.home:
         cfg.albums.home_query = args.home
@@ -426,6 +473,7 @@ def _cmd_albums(args: argparse.Namespace) -> int:
         for alb in result.albums
     ]
 
+    elapsed_sec = round(_time.monotonic() - t_start, 1)
     plan = {
         "version": 1,
         "input_dir": str(input_dir),
@@ -439,6 +487,7 @@ def _cmd_albums(args: argparse.Namespace) -> int:
             "total_albums": len(albums_payload),
             "photos_in_albums": sum(len(a["photos"]) for a in albums_payload),
             "skipped_photos": len(result.skipped_photos),
+            "elapsed_sec": elapsed_sec,
         },
         "albums": albums_payload,
         "skipped_photos": result.skipped_photos,
@@ -447,7 +496,7 @@ def _cmd_albums(args: argparse.Namespace) -> int:
     plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
 
     home_desc = result.home_info.get("label") or "none"
-    print(f"Processed {len(records)} images ({cache_hits} from cache, {errors} skipped).")
+    print(f"Processed {len(records)} images ({cache_hits} from cache, {errors} skipped) in {elapsed_sec:.1f}s.")
     print(f"Home location: {home_desc} (source={result.home_info.get('source')}, radius={cfg.albums.home_radius_km} km)")
     print(f"Proposed {len(albums_payload)} album(s) | Skipped {len(result.skipped_photos)} home/casual/unassigned photo(s).")
     for a in albums_payload:

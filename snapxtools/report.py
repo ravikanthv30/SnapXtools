@@ -16,6 +16,20 @@ def _fmt_ts(ts: float | None, source: str) -> str:
     return f"{dt} ({source})"
 
 
+def _fmt_duration(sec: float | int | None) -> str:
+    if sec is None:
+        return ""
+    s = float(sec)
+    if s < 60.0:
+        return f"{s:.1f}s"
+    m = int(s // 60)
+    r = int(round(s - m * 60))
+    if m < 60:
+        return f"{m}m {r}s"
+    h = m // 60
+    return f"{h}h {m % 60}m {r}s"
+
+
 def _fmt_bytes(num_bytes: int) -> str:
     value = float(num_bytes)
     for unit in ("B", "KB", "MB", "GB"):
@@ -129,6 +143,7 @@ def generate_html_report(plan: dict[str, Any], out_path: Path | str, embed_thumb
         else f"{summary.get('review_candidates', 0)} duplicate photo(s)"
     )
 
+    elapsed_txt = f" · took {_fmt_duration(summary['elapsed_sec'])}" if summary.get("elapsed_sec") is not None else ""
     parts.append(
         f"""
 <div class="header">
@@ -139,7 +154,7 @@ def generate_html_report(plan: dict[str, Any], out_path: Path | str, embed_thumb
     <div class="stat-box processed">
       <div class="stat-label">Processed</div>
       <div class="stat-value">{total_size_txt}</div>
-      <div class="stat-sub">{total_photos} photo(s) scanned</div>
+      <div class="stat-sub">{total_photos} photo(s) scanned{elapsed_txt}</div>
     </div>
     <div class="stat-box">
       <div class="stat-label">In Grouping</div>

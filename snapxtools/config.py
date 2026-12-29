@@ -11,6 +11,10 @@ class ClusteringConfig:
     time_window_minutes: float = 5.0
     gps_radius_meters: float = 150.0
     require_same_orientation: bool = True
+    require_same_face_count: bool = False
+    prominent_face_area_ratio: float = 0.25
+    prominent_face_min_score: float = 0.55
+    max_group_span_seconds: float = 120.0
     require_face_match_when_both_have_faces: bool = True
     min_same_person_face_sim: float = 0.58
     burst_tight_window_seconds: float = 10.0
@@ -35,21 +39,33 @@ class ClusteringConfig:
 class RankingConfig:
     weight_sharpness_full: float = 0.25
     weight_sharpness_face: float = 0.25
-    weight_sharpness_full_with_face: float = 0.12
-    weight_sharpness_face_with_face: float = 0.38
-    weight_resolution: float = 0.15
-    weight_face_size_clarity: float = 0.15
+    weight_sharpness_full_with_face: float = 0.10
+    weight_sharpness_face_with_face: float = 0.34
+    weight_resolution: float = 0.12
+    weight_face_size_clarity: float = 0.14
     weight_centering: float = 0.10
+    weight_head_pose: float = 0.10
     weight_eyes_open: float = 0.10
     eyes_closed_threshold: float = 0.35
     eyes_closed_penalty: float = 0.35
     eyes_heuristic_penalty: float = 0.05
+    head_down_pitch_threshold: float = 0.72
+    head_down_penalty: float = 0.16
     edge_crop_margin: float = 0.01
     edge_crop_penalty: float = 0.18
     off_center_threshold: float = 0.55
-    blurry_ratio_threshold: float = 0.50
-    solo_blurry_sharpness_threshold: float = 380.0
+    blurry_ratio_threshold: float = 0.45
+    blurry_face_abs_min: float = 18.0
+    portrait_bokeh_ratio: float = 1.6
+    portrait_fnumber_max: float = 2.8
+    solo_blurry_sharpness_threshold: float = 180.0
     lower_res_ratio_threshold: float = 0.60
+    multi_keeper_enabled: bool = True
+    keep_one_per_face_count: bool = True
+    multi_keeper_min_score: float = 0.80
+    max_keepers_small_group: int = 1
+    max_keepers_medium_group: int = 2
+    max_keepers_large_group: int = 3
 
 
 @dataclass

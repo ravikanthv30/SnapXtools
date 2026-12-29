@@ -69,6 +69,15 @@ _UI_HTML = r"""<!DOCTYPE html>
     flex: 1; min-width: 260px; background: #0a0c10; color: var(--text);
     border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font-size: 13px;
   }
+  .progress-panel {
+    display: none; margin-top: 12px; padding: 12px 14px; border-radius: 8px;
+    border: 1px solid var(--blue); background: rgba(88,166,255,0.10);
+  }
+  .progress-panel.open { display: block; }
+  .progress-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 8px; }
+  .progress-track { width: 100%; height: 10px; background: #0a0c10; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--blue), var(--green)); transition: width 0.25s ease; }
+  .progress-sub { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin-top: 6px; }
   .meta-grid { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; color: var(--muted); font-size: 14px; }
   .stats-row-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 14px 0 6px; font-weight: 700; }
   .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
@@ -134,14 +143,100 @@ _UI_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div id="banner" class="banner"></div>
+  <div id="progressPanel" class="progress-panel">
+    <div class="progress-top">
+      <strong id="progStage">Scanning...</strong>
+      <span id="progCount">0 / 0</span>
+    </div>
+    <div class="progress-track"><div id="progFill" class="progress-fill"></div></div>
+    <div class="progress-sub">
+      <span id="progMsg"></span>
+      <span id="progMeta"></span>
+    </div>
+  </div>
   <div id="app">Loading plan...</div>
 
 <script>
 let STATE = null;
 const SELECTED = new Set();
+let POLL_TIMER = null;
+
+function stopPolling() {
+  if (POLL_TIMER) { clearInterval(POLL_TIMER); POLL_TIMER = null; }
+}
+
+function renderProgress(prog) {
+  const panel = document.getElementById('progressPanel');
+  if (!prog || prog.state === 'idle') {
+    panel.classList.remove('open');
+    return;
+  }
+  const btn = document.getElementById('btnScanFolder');
+  if (prog.state === 'running') {
+    panel.classList.add('open');
+    if (btn) btn.disabled = true;
+    const total = Number(prog.total || 0);
+    const cur = Number(prog.current || 0);
+    const pct = total > 0 ? Math.min(100, Math.round(cur * 100 / total)) : 8;
+    const stageLabels = {
+      loading_models: 'Loading ONNX models',
+      discovering: 'Discovering images',
+      analyzing: 'Analyzing photos',
+      clustering: 'Grouping & ranking',
+    };
+    document.getElementById('progStage').textContent =
+      `${stageLabels[prog.stage] || prog.stage || 'Scanning'} — ${prog.folder || ''}`;
+    document.getElementById('progCount').textContent =
+      total > 0 ? `${cur} / ${total} (${pct}%)` : 'Preparing...';
+    document.getElementById('progFill').style.width = `${pct}%`;
+    document.getElementById('progMsg').textContent = prog.message || prog.current_file || '';
+    document.getElementById('progMeta').textContent =
+      `cache: ${prog.cache_hits || 0} · skipped: ${prog.errors || 0} · elapsed: ${Number(prog.elapsed_sec || 0).toFixed(1)}s`;
+    return;
+  }
+  if (btn) btn.disabled = false;
+  panel.classList.remove('open');
+}
+
+function startPolling() {
+  stopPolling();
+  POLL_TIMER = setInterval(async () => {
+    try {
+      const res = await fetch('/api/progress');
+      const prog = await res.json();
+      renderProgress(prog);
+      if (prog.state === 'done') {
+        stopPolling();
+        const s = prog.summary || {};
+        showBanner(
+          `SnapSweep finished in ${fmtDuration(s.elapsed_sec ?? prog.elapsed_sec)}: ${s.total_photos ?? 0} photo(s), ${s.total_groups ?? 0} group(s), ${s.review_candidates ?? 0} duplicate(s).`,
+          'ok'
+        );
+        await loadState(true);
+      } else if (prog.state === 'error') {
+        stopPolling();
+        showBanner(`Scan failed: ${prog.error || 'Unknown error'}`, 'err');
+      }
+    } catch (err) {
+      stopPolling();
+      showBanner(String(err), 'err');
+    }
+  }, 400);
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtDuration(sec) {
+  if (sec == null || isNaN(sec)) return '';
+  const s = Number(sec);
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = Math.floor(s / 60);
+  const r = Math.round(s - m * 60);
+  if (m < 60) return `${m}m ${r}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m ${r}s`;
 }
 
 function fmtBytes(n) {
@@ -310,6 +405,7 @@ function render() {
   if (removedOther > 0) breakdownParts.push(`${removedOther} moved/removed`);
   const breakdownTxt = breakdownParts.length ? breakdownParts.join(' · ') : 'No removals yet';
 
+  const elapsedTxt = s.elapsed_sec != null ? ` · took ${fmtDuration(s.elapsed_sec)}` : '';
   let html = `
     <div class="header">
       <h1>SnapSweep — Duplicate &amp; Burst Cleanup</h1>
@@ -323,7 +419,7 @@ function render() {
         <div class="stat-box processed">
           <div class="stat-label">Processed</div>
           <div class="stat-value">${totalBytesTxt}</div>
-          <div class="stat-sub">${totalPhotos} photo(s) scanned</div>
+          <div class="stat-sub">${totalPhotos} photo(s) scanned${elapsedTxt}</div>
         </div>
         <div class="stat-box">
           <div class="stat-label">In Grouping</div>
@@ -500,8 +596,8 @@ document.getElementById('app').addEventListener('click', async (ev) => {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Scan failed');
-      showBanner(`SnapSweep finished: ${data.total_photos} photo(s), ${data.total_groups} group(s), ${data.review_candidates} duplicate(s).`, 'ok');
-      await loadState(true);
+      renderProgress({state: 'running', folder, stage: 'loading_models', current: 0, total: 0, message: 'Starting scan...'});
+      startPolling();
     } catch (err) {
       showBanner(String(err), 'err');
       ev.target.disabled = false;
@@ -515,6 +611,12 @@ document.getElementById('app').addEventListener('click', async (ev) => {
 });
 
 loadState(true);
+fetch('/api/progress').then(r => r.json()).then(p => {
+  if (p && p.state === 'running') {
+    renderProgress(p);
+    startPolling();
+  }
+}).catch(() => {});
 </script>
 </body>
 </html>
@@ -555,7 +657,90 @@ class _ReviewState:
             }
         self.thumb_cache: dict[str, bytes] = {}
         self.lock = threading.Lock()
+        self.progress_lock = threading.Lock()
+        self.progress: dict[str, Any] = {
+            "state": "idle",
+            "folder": "",
+            "stage": "",
+            "current": 0,
+            "total": 0,
+            "current_file": "",
+            "cache_hits": 0,
+            "errors": 0,
+            "elapsed_sec": 0.0,
+            "message": "",
+            "error": None,
+            "summary": None,
+        }
+        self.scan_thread: threading.Thread | None = None
         self.action_by_path: dict[str, str] = self._load_action_history()
+
+    def get_progress(self) -> dict[str, Any]:
+        with self.progress_lock:
+            return dict(self.progress)
+
+    def start_background_scan(self, target: Path) -> bool:
+        import argparse
+        from .cli import _cmd_scan
+
+        with self.progress_lock:
+            if self.progress.get("state") == "running":
+                return False
+            self.progress = {
+                "state": "running",
+                "folder": str(target),
+                "stage": "loading_models",
+                "current": 0,
+                "total": 0,
+                "current_file": "",
+                "cache_hits": 0,
+                "errors": 0,
+                "elapsed_sec": 0.0,
+                "message": "Starting SnapSweep...",
+                "error": None,
+                "summary": None,
+            }
+
+        slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in target.name).strip("_") or "scan"
+        out_dir = (self.plan_path.parent.parent if self.plan_path else self.base_dir) / f"output_snapsweep_{slug}"
+
+        def _cb(update: dict[str, Any]) -> None:
+            with self.progress_lock:
+                self.progress.update(update)
+                self.progress["state"] = "running"
+
+        def _worker() -> None:
+            try:
+                ns = argparse.Namespace(
+                    input_dir=str(target),
+                    out=str(out_dir),
+                    config=None,
+                    cache=None,
+                    time_window=None,
+                    gps_radius=None,
+                    no_exif_fallback=False,
+                    allow_fallback=False,
+                    eye_heuristic=True,
+                    no_thumbnails=True,
+                )
+                rc = _cmd_scan(ns, progress_cb=_cb)
+                if rc != 0:
+                    raise RuntimeError("Scan failed. Check folder contents.")
+                self.reload_plan(out_dir / "plan.json")
+                with self.progress_lock:
+                    self.progress["state"] = "done"
+                    self.progress["stage"] = "done"
+                    self.progress["message"] = "Completed"
+                    self.progress["summary"] = self.plan.get("summary", {})
+            except Exception as exc:
+                with self.progress_lock:
+                    self.progress["state"] = "error"
+                    self.progress["stage"] = "error"
+                    self.progress["error"] = str(exc)
+
+        self.scan_thread = threading.Thread(target=_worker, daemon=True)
+        self.scan_thread.start()
+        return True
 
     def _load_action_history(self) -> dict[str, str]:
         if self.history_path and self.history_path.exists():
@@ -742,6 +927,9 @@ def create_server(
             if parsed.path == "/api/state":
                 self._send_json(HTTPStatus.OK, state.snapshot())
                 return
+            if parsed.path == "/api/progress":
+                self._send_json(HTTPStatus.OK, state.get_progress())
+                return
             if parsed.path == "/thumb":
                 qs = urllib.parse.parse_qs(parsed.query)
                 target = qs.get("path", [""])[0]
@@ -794,9 +982,6 @@ def create_server(
                 return
             if parsed.path == "/api/scan":
                 try:
-                    import argparse
-                    from .cli import _cmd_scan
-
                     length = int(self.headers.get("Content-Length") or "0")
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
                     folder = str(body.get("folder") or "").strip()
@@ -804,35 +989,10 @@ def create_server(
                     if not target.is_dir():
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Folder does not exist: {target}"})
                         return
-                    slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in target.name).strip("_") or "scan"
-                    out_dir = (state.plan_path.parent.parent if state.plan_path else state.base_dir) / f"output_snapsweep_{slug}"
-                    ns = argparse.Namespace(
-                        input_dir=str(target),
-                        out=str(out_dir),
-                        config=None,
-                        cache=None,
-                        time_window=None,
-                        gps_radius=None,
-                        no_exif_fallback=False,
-                        allow_fallback=False,
-                        eye_heuristic=True,
-                        no_thumbnails=True,
-                    )
-                    rc = _cmd_scan(ns)
-                    if rc != 0:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Scan failed. Check folder contents."})
+                    if not state.start_background_scan(target):
+                        self._send_json(HTTPStatus.CONFLICT, {"error": "A scan is already running."})
                         return
-                    state.reload_plan(out_dir / "plan.json")
-                    s = state.plan.get("summary", {})
-                    self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "total_photos": s.get("total_photos", 0),
-                            "total_groups": s.get("total_groups", 0),
-                            "review_candidates": s.get("review_candidates", 0),
-                            "plan_path": str(state.plan_path),
-                        },
-                    )
+                    self._send_json(HTTPStatus.ACCEPTED, {"started": True, "folder": str(target)})
                 except Exception as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return

@@ -57,10 +57,14 @@ def laplacian_variance(rgb_or_gray: Any, max_side: int = 512) -> float:
     from PIL import Image
 
     if isinstance(rgb_or_gray, Image.Image):
-        img = rgb_or_gray.convert("L")
-        if max(img.size) > max_side:
-            img = img.copy()
-            img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
+        w, h = rgb_or_gray.size
+        if max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            nw = max(1, int(round(w * scale)))
+            nh = max(1, int(round(h * scale)))
+            img = rgb_or_gray.resize((nw, nh), Image.Resampling.BILINEAR).convert("L")
+        else:
+            img = rgb_or_gray.convert("L")
         arr = np.asarray(img, dtype=np.float32)
     else:
         arr = np.asarray(rgb_or_gray, dtype=np.float32)
@@ -78,6 +82,72 @@ def laplacian_variance(rgb_or_gray: Any, max_side: int = 512) -> float:
         - 4.0 * arr[1:-1, 1:-1]
     )
     return float(lap.var())
+
+
+def tenengrad_sharpness(rgb_or_gray: Any) -> float:
+    """Sobel gradient energy (Tenengrad) — robust on smooth portrait/kid skin and eye strips."""
+    import numpy as np
+    from PIL import Image
+
+    if isinstance(rgb_or_gray, Image.Image):
+        arr = np.asarray(rgb_or_gray.convert("L"), dtype=np.float32)
+    else:
+        arr = np.asarray(rgb_or_gray, dtype=np.float32)
+        if arr.ndim == 3:
+            arr = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    if arr.shape[0] < 3 or arr.shape[1] < 3:
+        return 0.0
+    gx = (
+        (arr[:-2, 2:] + 2.0 * arr[1:-1, 2:] + arr[2:, 2:])
+        - (arr[:-2, :-2] + 2.0 * arr[1:-1, :-2] + arr[2:, :-2])
+    )
+    gy = (
+        (arr[2:, :-2] + 2.0 * arr[2:, 1:-1] + arr[2:, 2:])
+        - (arr[:-2, :-2] + 2.0 * arr[:-2, 1:-1] + arr[:-2, 2:])
+    )
+    return float(np.mean(gx * gx + gy * gy)) / 16.0
+
+
+def background_sharpness(rgb_image: Any, faces: list[Any], max_side: int = 512) -> float:
+    """Estimate sharpness of border/background region outside detected faces (for portrait bokeh ratio)."""
+    import numpy as np
+    from PIL import Image
+
+    ow, oh = rgb_image.size
+    if max(ow, oh) > max_side:
+        scale = max_side / float(max(ow, oh))
+        nw = max(1, int(round(ow * scale)))
+        nh = max(1, int(round(oh * scale)))
+        img = rgb_image.resize((nw, nh), Image.Resampling.BILINEAR).convert("L")
+    else:
+        img = rgb_image.convert("L")
+    arr = np.asarray(img, dtype=np.float32)
+    h, w = arr.shape
+    if h < 12 or w < 12:
+        return 0.0
+    # Start with outer-edge ring mask (top/left/right margins typically contain background)
+    mask = np.zeros((h, w), dtype=bool)
+    margin_x = max(2, int(w * 0.22))
+    margin_y = max(2, int(h * 0.22))
+    mask[:margin_y, :] = True
+    mask[:, :margin_x] = True
+    mask[:, w - margin_x :] = True
+    for f in faces:
+        x1 = max(0, int(f.x1 * w) - 4)
+        y1 = max(0, int(f.y1 * h) - 4)
+        x2 = min(w, int(f.x2 * w) + 4)
+        y2 = min(h, int(f.y2 * h) + 4)
+        mask[y1:y2, x1:x2] = False
+    lap = (
+        arr[:-2, 1:-1]
+        + arr[2:, 1:-1]
+        + arr[1:-1, :-2]
+        + arr[1:-1, 2:]
+        - 4.0 * arr[1:-1, 1:-1]
+    )
+    inner_mask = mask[1:-1, 1:-1]
+    vals = lap[inner_mask]
+    return float(vals.var()) if vals.size >= 32 else float(lap.var())
 
 
 def estimate_similarity_transform_5pt(src_pts: Any, dst_pts: Any) -> Any:
@@ -175,6 +245,8 @@ def create_thumbnail_data_uri(path: Path | str, max_side: int = 320, quality: in
 
     try:
         with Image.open(path) as img:
+            if img.format == "JPEG" and max(img.size) > max_side * 2:
+                img.draft("RGB", (max_side * 2, max_side * 2))
             img = ImageOps.exif_transpose(img).convert("RGB")
             img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
             buf = BytesIO()
