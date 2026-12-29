@@ -74,7 +74,7 @@ flowchart TD
 
 ```text
 SnapXtools/
-├── documentation/
+├── docs/
 │   └── SnapXtools_design.md        # This design document
 ├── README.md                       # Quickstart & usage guide
 ├── LICENSE                         # MIT license
